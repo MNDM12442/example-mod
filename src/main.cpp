@@ -1,100 +1,91 @@
-/**
- * Include the Geode headers.
- */
 #include <Geode/Geode.hpp>
+#include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/EditorUI.hpp>
 
-/**
- * Brings cocos2d and all Geode namespaces to the current scope.
- */
 using namespace geode::prelude;
 
-/**
- * `$modify` lets you extend and modify GD's classes.
- * To hook a function in Geode, simply $modify the class
- * and write a new function definition with the signature of
- * the function you want to hook.
- *
- * Here we use the overloaded `$modify` macro to set our own class name,
- * so that we can use it for button callbacks.
- *
- * Notice the header being included, you *must* include the header for
- * the class you are modifying, or you will get a compile error.
- *
- * Another way you could do this is like this:
- *
- * struct MyMenuLayer : Modify<MyMenuLayer, MenuLayer> {};
- */
-#include <Geode/modify/MenuLayer.hpp>
-class $modify(MyMenuLayer, MenuLayer) {
-	/**
-	 * Typically classes in GD are initialized using the `init` function, (though not always!),
-	 * so here we use it to add our own button to the bottom menu.
-	 *
-	 * Note that for all hooks, your signature has to *match exactly*,
-	 * `void init()` would not place a hook!
-	*/
-	bool init() {
-		/**
-		 * We call the original init function so that the
-		 * original class is properly initialized.
-		 */
-		if (!MenuLayer::init()) {
-			return false;
-		}
+constexpr int BAR_TAG = 91001;
+constexpr int GRID_TAG = 91002;
+constexpr int SPAWN_TRIGGER_ID = 1268;
 
-		/**
-		 * You can use methods from the `geode::log` namespace to log messages to the console,
-		 * being useful for debugging and such. See this page for more info about logging:
-		 * https://docs.geode-sdk.org/tutorials/logging
-		*/
-		log::debug("Hello from my MenuLayer::init hook! This layer has {} children.", this->getChildrenCount());
+// x where the song is at level time t (seconds): bisect the game's own x->time function.
+// A straight path is assumed, which is exactly what a tp loop breaks in the vanilla bar.
+static float xForTime(LevelEditorLayer* l, float t) {
+    float lo = 0.f, hi = 1000000.f;
+    for (int i = 0; i < 32; ++i) {
+        float mid = (lo + hi) * 0.5f;
+        if (l->timeForXPos(mid) < t) lo = mid; // VERIFY: timeForXPos exists with this signature
+        else hi = mid;
+    }
+    return lo;
+}
 
-		/**
-		 * See this page for more info about buttons
-		 * https://docs.geode-sdk.org/tutorials/buttons
-		*/
-		auto myButton = CCMenuItemSpriteExtra::create(
-			CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png"),
-			this,
-			/**
-			 * Here we use the name we set earlier for our modify class.
-			*/
-			menu_selector(MyMenuLayer::onMyButton)
-		);
+static void buildGrid(LevelEditorLayer* l, CCNode* parent) {
+    auto mod = Mod::get();
+    float bpm = mod->getSettingValue<double>("bpm");
+    float first = mod->getSettingValue<double>("first-beat");
+    float offset = mod->getSettingValue<double>("song-offset");
+    float len = FMODAudioEngine::sharedEngine()->getMusicLengthMS(0) / 1000.f; // VERIFY: getMusicLengthMS
+    float step = 60.f / bpm;
 
-		/**
-		 * Here we access the `bottom-menu` node by its ID, and add our button to it.
-		 * Node IDs are a Geode feature, see this page for more info about it:
-		 * https://docs.geode-sdk.org/tutorials/nodetree
-		*/
-		auto menu = this->getChildByID("bottom-menu");
-		menu->addChild(myButton);
+    auto grid = CCDrawNode::create();
+    grid->setTag(GRID_TAG);
+    for (int i = 0; first + i * step < len; ++i) {
+        float x = xForTime(l, first + i * step - offset);
+        float a = (i % 4 == 0) ? 0.5f : 0.2f; // brighter every 4th beat
+        grid->drawSegment({x, -1000.f}, {x, 3000.f}, 0.5f, {1.f, 1.f, 1.f, a});
+    }
+    parent->addChild(grid, 999);
+}
 
-		/**
-		 * The `_spr` string literal operator just prefixes the string with
-		 * your mod id followed by a slash. This is good practice for setting your own node ids.
-		*/
-		myButton->setID("my-button"_spr);
+class $modify(SyncLayer, LevelEditorLayer) {
+    void update(float dt) {
+        LevelEditorLayer::update(dt);
 
-		/**
-		 * We update the layout of the menu to ensure that our button is properly placed.
-		 * This is yet another Geode feature, see this page for more info about it:
-		 * https://docs.geode-sdk.org/tutorials/layouts
-		*/
-		menu->updateLayout();
+        auto layer = m_objectLayer;
+        auto bar = layer->getChildByTag(BAR_TAG);
 
-		/**
-		 * We return `true` to indicate that the class was properly initialized.
-		 */
-		return true;
-	}
+        if (m_playbackMode != PlaybackMode::Playing) {
+            if (bar) {
+                bar->removeFromParent();
+                layer->removeChildByTag(GRID_TAG);
+            }
+            return;
+        }
 
-	/**
-	 * This is the callback function for the button we created earlier.
-	 * The signature for button callbacks must always be the same,
-	 * return type `void` and taking a `CCObject*`.
-	*/
-	void onMyButton(CCObject*) {
-		FLAlertLayer::create("Geode", "Hello from my custom mod!", "OK")->show();
-	}
+        if (!bar) {
+            auto b = CCLayerColor::create({255, 140, 0, 255}, 2.f, 4000.f);
+            b->setTag(BAR_TAG);
+            b->setPositionY(-1000.f);
+            layer->addChild(b, 1000);
+            bar = b;
+            buildGrid(this, layer);
+        }
+
+        float offset = Mod::get()->getSettingValue<double>("song-offset");
+        float t = FMODAudioEngine::sharedEngine()->getMusicTimeMS(0) / 1000.f - offset;
+        bar->setPositionX(xForTime(this, t));
+    }
+};
+
+// After "create loop", put a tick-aligned delay on the last spawn trigger.
+// 0.005s is 1.2 ticks at 240 TPS, so the teleport fires after 1 tick, then 2, uneven -> stutter.
+class $modify(LoopUI, EditorUI) {
+    void onCreateLoop(CCObject* sender) { // VERIFY: onCreateLoop exists
+        EditorUI::onCreateLoop(sender);
+
+        auto sel = this->getSelectedObjects();
+        if (!sel) return;
+
+        EffectGameObject* last = nullptr;
+        for (auto obj : CCArrayExt<GameObject*>(sel)) {
+            if (obj->m_objectID == SPAWN_TRIGGER_ID) last = static_cast<EffectGameObject*>(obj);
+        }
+        if (!last) return;
+
+        auto ticks = Mod::get()->getSettingValue<int64_t>("loop-ticks");
+        auto tps = Mod::get()->getSettingValue<int64_t>("tps");
+        // minus a quarter tick so float error can't push it to ticks+1
+        last->m_spawnDelay = (ticks - 0.25f) / tps; // VERIFY: field holding spawn trigger delay
+    }
 };

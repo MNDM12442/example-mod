@@ -1,91 +1,51 @@
 #include <Geode/Geode.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
-#include <Geode/modify/EditorUI.hpp>
-
 using namespace geode::prelude;
 
-constexpr int BAR_TAG = 91001;
-constexpr int GRID_TAG = 91002;
-constexpr int SPAWN_TRIGGER_ID = 1268;
-
-// x where the song is at level time t (seconds): bisect the game's own x->time function.
-// A straight path is assumed, which is exactly what a tp loop breaks in the vanilla bar.
-static float xForTime(LevelEditorLayer* l, float t) {
-    float lo = 0.f, hi = 1000000.f;
-    for (int i = 0; i < 32; ++i) {
-        float mid = (lo + hi) * 0.5f;
-        if (l->timeForXPos(mid) < t) lo = mid; // VERIFY: timeForXPos exists with this signature
-        else hi = mid;
-    }
-    return lo;
-}
-
-static void buildGrid(LevelEditorLayer* l, CCNode* parent) {
-    auto mod = Mod::get();
-    float bpm = mod->getSettingValue<double>("bpm");
-    float first = mod->getSettingValue<double>("first-beat");
-    float offset = mod->getSettingValue<double>("song-offset");
-    float len = FMODAudioEngine::sharedEngine()->getMusicLengthMS(0) / 1000.f; // VERIFY: getMusicLengthMS
-    float step = 60.f / bpm;
-
-    auto grid = CCDrawNode::create();
-    grid->setTag(GRID_TAG);
-    for (int i = 0; first + i * step < len; ++i) {
-        float x = xForTime(l, first + i * step - offset);
-        float a = (i % 4 == 0) ? 0.5f : 0.2f; // brighter every 4th beat
-        grid->drawSegment({x, -1000.f}, {x, 3000.f}, 0.5f, {1.f, 1.f, 1.f, a});
-    }
-    parent->addChild(grid, 999);
-}
-
-class $modify(SyncLayer, LevelEditorLayer) {
-    void update(float dt) {
-        LevelEditorLayer::update(dt);
-
-        auto layer = m_objectLayer;
-        auto bar = layer->getChildByTag(BAR_TAG);
-
-        if (m_playbackMode != PlaybackMode::Playing) {
-            if (bar) {
-                bar->removeFromParent();
-                layer->removeChildByTag(GRID_TAG);
-            }
-            return;
-        }
-
-        if (!bar) {
-            auto b = CCLayerColor::create({255, 140, 0, 255}, 2.f, 4000.f);
-            b->setTag(BAR_TAG);
-            b->setPositionY(-1000.f);
-            layer->addChild(b, 1000);
-            bar = b;
-            buildGrid(this, layer);
-        }
-
-        float offset = Mod::get()->getSettingValue<double>("song-offset");
-        float t = FMODAudioEngine::sharedEngine()->getMusicTimeMS(0) / 1000.f - offset;
-        bar->setPositionX(xForTime(this, t));
-    }
+// --- Pad touch ripple -------------------------------------------------------
+class $modify(PlayerObject) {
+	void bumpPlayer(float p0, int p1, bool p2, GameObject* pad) {
+		PlayerObject::bumpPlayer(p0, p1, p2, pad);
+		auto lel = LevelEditorLayer::get();
+		if (!lel || !pad || m_gameLayer != lel) return;
+		auto wave = CCCircleWave::create(10.f, 45.f, 0.3f, false);
+		wave->setPosition(pad->getPosition());
+		lel->m_objectLayer->addChild(wave, 100);
+	}
 };
 
-// After "create loop", put a tick-aligned delay on the last spawn trigger.
-// 0.005s is 1.2 ticks at 240 TPS, so the teleport fires after 1 tick, then 2, uneven -> stutter.
-class $modify(LoopUI, EditorUI) {
-    void onCreateLoop(CCObject* sender) { // VERIFY: onCreateLoop exists
-        EditorUI::onCreateLoop(sender);
+// --- Camera shake -----------------------------------------------------------
+// shortcut: offsets m_objectLayer only (background doesn't shake), upgrade if needed
+static float s_left = 0.f, s_wait = 0.f, s_str = 0.f, s_int = 0.f;
+static CCPoint s_off;
 
-        auto sel = this->getSelectedObjects();
-        if (!sel) return;
+static float rnd() { return rand() / (float)RAND_MAX * 2.f - 1.f; }
 
-        EffectGameObject* last = nullptr;
-        for (auto obj : CCArrayExt<GameObject*>(sel)) {
-            if (obj->m_objectID == SPAWN_TRIGGER_ID) last = static_cast<EffectGameObject*>(obj);
-        }
-        if (!last) return;
+class $modify(EffectGameObject) {
+	void triggerObject(GJBaseGameLayer* layer, int p1, gd::vector<int> const* p2) {
+		EffectGameObject::triggerObject(layer, p1, p2);
+		if (m_objectID == 1520 && layer == LevelEditorLayer::get()) { // 1520 = Shake trigger
+			s_left = m_duration;
+			s_str = m_shakeStrength;
+			s_int = m_shakeInterval;
+			s_wait = 0.f;
+		}
+	}
+};
 
-        auto ticks = Mod::get()->getSettingValue<int64_t>("loop-ticks");
-        auto tps = Mod::get()->getSettingValue<int64_t>("tps");
-        // minus a quarter tick so float error can't push it to ticks+1
-        last->m_spawnDelay = (ticks - 0.25f) / tps; // VERIFY: field holding spawn trigger delay
-    }
+class $modify(LevelEditorLayer) {
+	void update(float dt) {
+		LevelEditorLayer::update(dt);
+		if (s_left <= 0.f) return;
+		s_left -= dt;
+		s_wait -= dt;
+		if (s_wait <= 0.f) {
+			s_off = ccp(rnd(), rnd()) * s_str;
+			s_wait = s_int;
+		}
+		// updateCamera resets the layer position every frame, so no restore needed
+		if (s_left > 0.f) m_objectLayer->setPosition(m_objectLayer->getPosition() + s_off);
+	}
 };
